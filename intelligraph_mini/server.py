@@ -162,11 +162,14 @@ def _build_tools():
     return [
         types.Tool(name="search", description=(
             "Search the codebase for symbols, files, or concepts. "
+            "Works equally well for exact names ('UserStatus'), file paths ('types/enums'), "
+            "or natural language ('how authentication works'). "
             "Returns name, kind, file path with line ranges (file:start-end), and confidence [H/M/L]. "
             "Use built-in Read with offset=line_start, limit=line_end-line_start to get source. "
             "Use this FIRST — replaces grep and glob."
         ), inputSchema={"type": "object", "properties": {
-            "query": {"type": "string"}
+            "query": {"type": "string"},
+            "near": {"type": "string", "description": "Optional: only return files connected to this symbol or file path (within 3 graph hops). Use when you know which subsystem you're working in."},
         }, "required": ["query"]}),
         types.Tool(name="node", description=(
             "Get a symbol's connections (callers, callees, imports) with file:line ranges. "
@@ -234,46 +237,67 @@ def _dispatch(name, args):
 
     if name == "search":
         query = args.get("query", "")
-        results = provider.hybrid_search(query, max_results=10, embedding_weight=0.4)
-        if not results:
+        near = args.get("near", "")
+        results = provider.hybrid_search(query, max_results=10, embedding_weight=0.4, near=near)
+
+        # Check for LOW confidence guidance entries (appended by router)
+        guidance = [r for r in results if "low_confidence_guidance" in r.get("reason", []) or "no_match" in r.get("reason", [])]
+        real_results = [r for r in results if r not in guidance]
+
+        if not real_results:
             _log_call("search", 0, 0)
+            for g in guidance:
+                return g.get("confidence_reason", f"No symbols found matching '{query}'.")
             return f"No symbols found matching '{query}'."
 
-        # Dedup: same query in same session → cached one-liner
-        cache_key = query.lower().strip()
+        # Dedup: same query+near in same session → cached one-liner
+        cache_key = f"{query.lower().strip()}|{near.lower().strip()}"
         if cache_key in _SESSION_SEARCHES:
             prev = _SESSION_SEARCHES[cache_key]
             return f"[CACHED] Same as search#{prev['call_id']}. Files: {', '.join(prev['files'])}"
 
         call_id = _SESSION_CALL_COUNTER[0] + 1
-        top_conf = results[0].get("confidence", "MEDIUM")
+        top_conf = real_results[0].get("confidence", "MEDIUM")
         conf_tag = {"HIGH": "H", "MEDIUM": "M", "LOW": "L"}.get(top_conf, "M")
 
-        lines = [f'## "{query}" — {len(results)} results [{conf_tag}]']
+        lines = [f'## "{query}" — {len(real_results)} results [{conf_tag}]']
         files_list = []
 
-        for i, r in enumerate(results[:10], 1):
-            rname = r.get("name", "?")
-            kind = r.get("kind", "?")
+        for i, r in enumerate(real_results, 1):
             fp = r.get("file_path", "?")
-            ls = r.get("line_start", 0)
-            le = r.get("line_end", 0)
             r_conf = r.get("confidence", "MEDIUM")
             r_tag = {"HIGH": "H", "MEDIUM": "M", "LOW": "L"}.get(r_conf, "M")
+            is_path_match = "path_match" in r.get("reason", [])
 
-            if ls and le and le > ls:
-                loc = f"{fp}:{ls}-{le}"
-            elif ls:
-                loc = f"{fp}:{ls}"
+            if is_path_match:
+                files_list.append(fp)
+                connections = r.get("connections", [])
+                if connections:
+                    lines.append(f"{i}. {fp} — connected to: {', '.join(connections)} [{r_tag}]")
+                else:
+                    lines.append(f"{i}. {fp} [{r_tag}]")
+                _track_seen(fp, "search", call_id)
             else:
-                loc = fp
-            files_list.append(loc)
-            lines.append(f"{i}. {rname} ({kind}) {loc} [{r_tag}]")
-            _track_seen(fp, "search", call_id, had_signature=bool(r.get("signature")))
+                rname = r.get("name", "?")
+                kind = r.get("kind", "?")
+                ls = r.get("line_start", 0)
+                le = r.get("line_end", 0)
+                if ls and le and le > ls:
+                    loc = f"{fp}:{ls}-{le}"
+                elif ls:
+                    loc = f"{fp}:{ls}"
+                else:
+                    loc = fp
+                files_list.append(loc)
+                lines.append(f"{i}. {rname} ({kind}) {loc} [{r_tag}]")
+                _track_seen(fp, "search", call_id, had_signature=bool(r.get("signature")))
+
+        for g in guidance:
+            lines.append(f"\n{g.get('confidence_reason', '')}")
 
         _SESSION_SEARCHES[cache_key] = {"call_id": call_id, "files": files_list}
         est_tokens = sum(len(l) for l in lines) // 4
-        _log_call("search", len(results), est_tokens)
+        _log_call("search", len(real_results), est_tokens)
         return "\n".join(lines)
 
     if name == "node":
